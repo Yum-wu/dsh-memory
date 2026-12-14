@@ -3,7 +3,7 @@
 // 这里测的是**真落盘**行为 —— 锁、原子写、pending 生命周期。
 // 分级判据(纯函数)在 memory-store.test.js 里测。
 
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -30,8 +30,18 @@ import {
 } from '../lib/write-store.mjs'
 
 /** 每个测试一个独立临时记忆根,避免互相污染。 */
+// 2026-10-26 Round 338：临时目录必须回收 —— %TEMP% 里曾积 544 个 dsh-memory-*/hitlog-* 残留
+// （mkdtempSync 建完没人删）。统一登记 + after() 清理，判据是「跑完 npm test 新增该类目录数 = 0」。
+const __TMP_DIRS = []
+after(() => {
+  for (const d of __TMP_DIRS) {
+    try { fs.rmSync(d, { recursive: true, force: true }) } catch { /* 清理失败不该掩盖测试结论 */ }
+  }
+})
+
 function tmpRoot() {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-ws-'))
+  __TMP_DIRS.push(d)
   fs.writeFileSync(path.join(d, 'MEMORY.md'), '## 当前主线\n- 人工条目 [source: a; added: 2026-01-01]\n')
   return d
 }

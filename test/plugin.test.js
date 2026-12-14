@@ -1,7 +1,7 @@
 // 插件接线测试:用 mock ctx 跑 apply(),不重启 DSH 就能验证 section/tools 是否注册正确。
 // 这是本项目能"改完立刻验收"的关键 —— 宿主插件改动本来必须重启才生效。
 
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -10,11 +10,21 @@ import { fileURLToPath } from 'node:url'
 
 import { apply, defaultMemoryRoot, inject, name } from '../lib/index.js'
 
+// 2026-10-26 Round 338：临时目录必须回收 —— %TEMP% 里曾积 544 个 dsh-memory-*/hitlog-* 残留
+// （mkdtempSync 建完没人删）。统一登记 + after() 清理，判据是「跑完 npm test 新增该类目录数 = 0」。
+const __TMP_DIRS = []
+after(() => {
+  for (const d of __TMP_DIRS) {
+    try { fs.rmSync(d, { recursive: true, force: true }) } catch { /* 清理失败不该掩盖测试结论 */ }
+  }
+})
+
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const FIXTURE = path.join(HERE, 'fixtures', 'memory')
 
 function tmpRoot() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-plugin-'))
+  __TMP_DIRS.push(root)
   // ⚠ 受限前缀由**记忆仓自己**声明(硬规则 8:公开源码里零具体值)。
   //   这里用**合成前缀**,与任何真实目录名无关。
   fs.writeFileSync(path.join(root, '.restricted.json'), JSON.stringify({ scopes: ['restricted'], sources: ['vendor/'] }))
@@ -53,7 +63,11 @@ function makeCtx() {
 
 function setup(config) {
   const ctx = makeCtx()
-  apply(ctx, config)
+  // 2026-10-26 Round 330：插件接线测试**默认关闭命中埋点**（hitLog: false ⇒ 零 IO）。
+  // 为什么：埋点一旦开启，测试调用 memory_search/memory_read 就会往**真实**日志目录
+  //   ~/.dsh/logs/memory-hits/ 写 fixture 行（Round 329 实测脏了 7 行：aquarium/*、zzzqqqxxx 等）。
+  //   观测数据只追加不删 ⇒ 测试必须先隔离，而不是事后清理。要测埋点本身的用例显式传 hitLog。
+  apply(ctx, { hitLog: false, ...config })
   return ctx
 }
 
@@ -149,7 +163,7 @@ test('⚠ 阶段 A:注入段带**每进程随机** nonce 围栏,不是固定字�
 
 // ------------------------------------------------------------ 工具注册
 
-test('注册 7 个工具:2 个只读 + 4 个写入路径 + 1 个自审', () => {
+test('注册 8 个工具:2 个只读 + 1 个语义召回 + 4 个写入路径 + 1 个自审', () => {
   const ctx = setup({ memoryRoot: FIXTURE })
   const names = ctx.registeredTools.map((t) => t.name).sort()
   assert.deepEqual(names, [
@@ -159,6 +173,7 @@ test('注册 7 个工具:2 个只读 + 4 个写入路径 + 1 个自审', () => {
     'memory_reject',
     'memory_review',
     'memory_search',
+    'memory_semantic_search',
     'memory_write',
   ])
   for (const t of ctx.registeredTools) {
@@ -212,6 +227,24 @@ test('memory_search:截断与「未覆盖文档清单」都要可见(硬规则 7
   for (const f of hit.otherFiles) assert.ok(!covered.has(f), `${f} 既在 hits 又在 otherFiles`)
 })
 
+test('memory_search:as_of 按历史版本检索(added 晚于锚点的不算)', async () => {
+  const root = tmpRoot()
+  fs.writeFileSync(path.join(root, 'MEMORY.md'), [
+    '- zzqafact 老事实,一直有效 [source: a; added: 2026-10-01]',
+    '- zzqafuture 后来才有的事实 [source: b; added: 2026-11-05]',
+  ].join('\n'))
+  const ctx = setup({ memoryRoot: root })
+  const tool = ctx.registeredTools.find((t) => t.name === 'memory_search')
+
+  const past = await tool.execute({ q: 'zzqafact', as_of: '2026-10-20' })
+  assert.ok(past.hits.some((h) => h.path === 'MEMORY.md'), 'as_of 时点已存在的条目应命中')
+  assert.equal(past.asOf, '2026-10-20', '返回值必须回显 as_of 锚点')
+
+  const future = await tool.execute({ q: 'zzqafuture', as_of: '2026-10-20' })
+  assert.equal(future.hits.length, 0, 'added 晚于 as_of 的条目,当时还不存在,不该命中')
+  assert.equal(future.asOfFiltered, 1, 'asOfFiltered 必须可见被剥掉的条数')
+})
+
 test('memory_read:返回指定文件全文', async () => {
   const ctx = setup({ memoryRoot: FIXTURE })
   const tool = ctx.registeredTools.find((t) => t.name === 'memory_read')
@@ -237,13 +270,13 @@ test('memory_write:自动写入 ⇒ 进常驻索引,且人工小节一字不改'
   const root = tmpRoot()
   fs.writeFileSync(path.join(root, 'MEMORY.md'), '## 当前主线\n- 人工条目 [source: a; added: 2026-01-01]\n')
   const ctx = setup({ memoryRoot: root })
-  const r = await writeTool(ctx).execute({ text: 'zzqauto 一条事实', source: 'dsh://session/x' })
+  const r = await writeTool(ctx).execute({ text: 'zzqauto 一条事实', source: 'dsh://session/x#seq=1', kind: 'fact' })
   assert.equal(r.channel, 'index')
   assert.equal(r.path, 'MEMORY.md')
   const index = fs.readFileSync(path.join(root, 'MEMORY.md'), 'utf8')
   assert.match(index, /- 人工条目 \[source: a; added: 2026-01-01\]/, '人工小节必须原样')
   assert.match(index, /## 自动记录/)
-  assert.match(index, /- zzqauto 一条事实 \[source: dsh:\/\/session\/x; added: \d{4}-\d{2}-\d{2}\]/)
+  assert.match(index, /- zzqauto 一条事实 \[source: dsh:\/\/session\/x#seq=1; added: \d{4}-\d{2}-\d{2}\]/)
 })
 
 test('memory_write:受限类落 pending,且 pending 不进常驻段', async () => {
@@ -262,7 +295,7 @@ test('memory_write:⚠ 命中密钥 ⇒ 拒收且**磁盘上找不到原文**', 
   fs.writeFileSync(path.join(root, 'MEMORY.md'), '## 当前主线\n')
   const ctx = setup({ memoryRoot: root })
   const secret = 'sk-abcdefghijklmnopqrstuvwx'
-  const r = await writeTool(ctx).execute({ text: `key=${secret}`, source: 'dsh://x' })
+  const r = await writeTool(ctx).execute({ text: `key=${secret}`, source: 'dsh://session/x#seq=1' })
   assert.equal(r.channel, 'rejected')
   assert.equal(r.reason.includes(secret), false, '理由里不得复述密钥原文')
 
@@ -317,7 +350,7 @@ test('memory_reject:删 pending + 留抑制记录,同一内容再写直接拒收
   assert.match(rr.hash, /^[0-9a-f]{16}$/)
 
   // 同一条内容再写 ⇒ 命中抑制记录(WeKnora 的「拒绝留痕防重抽」)
-  const again = await writeTool(ctx).execute({ text: 'zzqreject 一条事实', source: 'vendor/AGENTS.md' })
+  const again = await writeTool(ctx).execute({ text: 'zzqreject 一条事实', source: 'AGENTS.md' })
   assert.equal(again.channel, 'rejected')
   assert.match(again.reason, /抑制记录/)
 })
@@ -326,9 +359,9 @@ test('memory_write:与既有条目完全重复 ⇒ 拒收(不重复入库)', asy
   const root = tmpRoot()
   fs.writeFileSync(path.join(root, 'MEMORY.md'), '## 当前主线\n')
   const ctx = setup({ memoryRoot: root })
-  const first = await writeTool(ctx).execute({ text: 'zzqdup 一条事实', source: 'dsh://x' })
+  const first = await writeTool(ctx).execute({ text: 'zzqdup 一条事实', source: 'dsh://session/x#seq=1', kind: 'fact' })
   assert.equal(first.channel, 'index')
-  const second = await writeTool(ctx).execute({ text: 'zzqdup 一条事实', source: 'dsh://x' })
+  const second = await writeTool(ctx).execute({ text: 'zzqdup 一条事实', source: 'dsh://session/x#seq=1', kind: 'fact' })
   assert.equal(second.channel, 'rejected')
   assert.match(second.reason, /重复/)
 })
@@ -423,4 +456,117 @@ test('⚠ 过期提醒必须落在**数据围栏之外**(它是指令,不是数�
 test('注册了 effect 清理标签', () => {
   const ctx = setup({ memoryRoot: FIXTURE })
   assert.ok(ctx.effectLabels.includes('dsh-memory.section()'))
+})
+
+
+// ------------------------------------------------------------ 语义召回(P3)
+
+test('memory_semantic_search:服务可达时返回向量命中', async () => {
+  const ctx = setup({ memoryRoot: FIXTURE })
+  const tool = ctx.registeredTools.find((t) => t.name === 'memory_semantic_search')
+  const orig = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) })
+    return {
+      ok: true,
+      json: async () => ({ ok: true, count: 1, hits: [{ path: 'aquarium/tank-rules.md', score: 0.71, snippet: '禁养品种' }] }),
+    }
+  }
+  try {
+    const r = await tool.execute({ q: '哪些品种不能养', limit: 3 })
+    assert.equal(r.available, true)
+    assert.equal(r.count, 1)
+    assert.equal(r.hits[0].path, 'aquarium/tank-rules.md')
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].url, /\/search$/)
+    assert.deepEqual(calls[0].body, { query: '哪些品种不能养', limit: 3 })
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test('memory_semantic_search:服务不可达时降级不抛错(核心检索不能因增强层挂掉)', async () => {
+  const ctx = setup({ memoryRoot: FIXTURE })
+  const tool = ctx.registeredTools.find((t) => t.name === 'memory_semantic_search')
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error('ECONNREFUSED 127.0.0.1:18766') }
+  try {
+    const r = await tool.execute({ q: '随便问问' })
+    assert.equal(r.available, false)
+    assert.match(r.reason, /ECONNREFUSED/)
+    assert.match(r.fallback, /memory_search/, '降级提示必须指向 memory_search')
+    assert.ok(r.hint, '必须给出启动命令')
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test('memory_semantic_search:limit 上限被夹到 20,q 为空直接返回空集', async () => {
+  const ctx = setup({ memoryRoot: FIXTURE })
+  const tool = ctx.registeredTools.find((t) => t.name === 'memory_semantic_search')
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (_url, init) => {
+    seen.push(JSON.parse(init.body))
+    return { ok: true, json: async () => ({ ok: true, count: 0, hits: [] }) }
+  }
+  try {
+    await tool.execute({ q: 'x', limit: 999 })
+    assert.equal(seen[0].limit, 20, 'limit 必须夹到 20')
+    const empty = await tool.execute({ q: '   ' })
+    assert.equal(empty.count, 0)
+    assert.equal(seen.length, 1, '空 q 不应发请求')
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+// ------------------------------------------------------------ ds-bot 隔离
+
+test('ds-bot 会话默认跳过 dsh-memory 常驻注入，但保留只读工具且可用 skipDsBot:false 恢复', () => {
+  const root = tmpRoot()
+  fs.writeFileSync(path.join(root, 'MEMORY.md'), '- 主系统记忆条目')
+  const botStatePath = path.join(root, 'bot-state.json')
+  fs.writeFileSync(botStatePath, JSON.stringify({
+    bots: {
+      'bot-1': {
+        id: 'bot-1',
+        sessionId: 'sess-active-1',
+        segments: [{ sessionId: 'sess-old-1' }],
+        tasks: [{ sessionId: 'sess-task-1', segments: [{ sessionId: 'sess-task-seg-1' }] }],
+      },
+    },
+    rooms: {
+      'room-1': {
+        id: 'room-1',
+        sessions: { 'bot-1': 'sess-group-1' },
+        segments: { 'bot-1': [{ sessionId: 'sess-group-old-1' }] },
+      },
+    },
+  }))
+
+  const ctxSkip = setup({ memoryRoot: root, botStatePath })
+  const textFn = ctxSkip.registeredSections[0].text
+  assert.equal(textFn({ agent: { id: 'sess-active-1' } }), '', '当前 Bot 会话应跳过常驻注入')
+  assert.equal(textFn({ agent: { id: 'sess-old-1' } }), '', 'Bot 历史分段应跳过常驻注入')
+  assert.equal(textFn({ agent: { id: 'sess-task-1' } }), '', 'Bot 任务会话应跳过常驻注入')
+  assert.equal(textFn({ agent: { id: 'sess-group-1' } }), '', 'Bot 群内会话应跳过常驻注入')
+  assert.equal(textFn({ agent: { id: 'room-1' } }), '', '群 relay 会话应跳过常驻注入')
+  assert.match(textFn({ agent: { id: 'normal-dsh-session' } }), /主系统记忆条目/, '普通 DSH 会话照常注入')
+  assert.match(textFn(), /主系统记忆条目/, '无 context 调用保持兼容')
+  assert.ok(ctxSkip.registeredTools.some((t) => t.name === 'memory_search'), '仍应保留 memory_search 按需工具')
+
+  // state.json mtime 变化后（新 Bot/分段写入），缓存应自动刷新
+  const nextMtime = new Date(Date.now() + 2000)
+  fs.writeFileSync(botStatePath, JSON.stringify({
+    bots: { 'bot-2': { id: 'bot-2', sessionId: 'sess-active-2' } },
+    rooms: {},
+  }))
+  fs.utimesSync(botStatePath, nextMtime, nextMtime)
+  assert.equal(textFn({ agent: { id: 'sess-active-2' } }), '', 'state.json 更新后新会话立即生效')
+
+  // skipDsBot: false 开关关闭隔离
+  const ctxKeep = setup({ memoryRoot: root, botStatePath, skipDsBot: false })
+  assert.match(ctxKeep.registeredSections[0].text({ agent: { id: 'sess-active-2' } }), /主系统记忆条目/)
 })

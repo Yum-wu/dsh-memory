@@ -26,8 +26,8 @@
       name: 'dsh-memory'
       config:
         # 常驻注入段的硬预算(行数 / 字节,双限,超限截断并留可见标记)
-        maxIndexLines: 60
-        maxIndexBytes: 4096
+        maxIndexLines: 120
+        maxIndexBytes: 16384
         # 段落 order。100 = 紧跟 persona(0)、早于策略(500)与工具描述(1000+)
         sectionOrder: 100
         # 单次检索最多扫描的文件数(限制工作量,因为 timeoutMs 中断不了同步 IO)

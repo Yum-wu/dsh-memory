@@ -88,16 +88,25 @@ function naiveSubstring(docs, q) {
 }
 
 function keywordOr(docs, q) {
-  // 按空白与常见分隔切词;ASCII 不分大小写。命中数即为分数。
-  const terms = String(q ?? '').toLowerCase().split(/[\s,，。、;；:：!！?？()（）\[\]「」【】/]+/).filter((t) => t.length > 0)
-  if (terms.length === 0) return []
+  // 按空白与常见分隔切词;ASCII 不分大小写;中文连续段按 2-gram 兜底(单字保留)。命中数即为分数。
+  const raw = String(q ?? '').toLowerCase().split(/[\s,，。、;；:：!！?？()（）\[\]「」【】/]+/).filter((t) => t.length > 0)
+  const terms = new Set()
+  for (const part of raw) {
+    for (const w of part.match(/[a-z0-9]+/g) || []) terms.add(w)
+    for (const run of part.match(/[\u4e00-\u9fff]+/g) || []) {
+      if (run.length <= 2) terms.add(run)
+      else for (let i = 0; i + 1 < run.length; i++) terms.add(run.slice(i, i + 2))
+    }
+  }
+  const termList = [...terms]
+  if (termList.length === 0) return []
   const out = []
   for (const d of docs) {
     const hay = (d.rel + '\n' + d.text).toLowerCase()
     let score = 0
-    for (const t of terms) if (hay.includes(t)) score++
+    for (const t of termList) if (hay.includes(t)) score++
     if (score === 0) continue
-    out.push({ doc: d, score, snippet: d.text.split(/\r?\n/).find((l) => terms.some((t) => l.toLowerCase().includes(t))) ?? '' })
+    out.push({ doc: d, score, snippet: d.text.split(/\r?\n/).find((l) => termList.some((t) => l.toLowerCase().includes(t))) ?? '' })
   }
   out.sort((a, b) => b.score - a.score)
   return out

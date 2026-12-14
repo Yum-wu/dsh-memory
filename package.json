@@ -1,6 +1,10 @@
 {
   "name": "dsh-memory",
   "version": "0.1.0",
+  "engines": {
+    "dsh": "^0.2.0-rc.1 || ^0.2.1-rc.1",
+    "node": "^22.19.0 || >=24.0.0"
+  },
   "description": "Cross-session long-term memory for DeepSeek Harness: markdown files + a budgeted constant system-prompt section + two read-only retrieval tools. Zero runtime dependencies.",
   "type": "module",
   "main": "lib/index.js",
